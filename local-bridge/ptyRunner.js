@@ -267,7 +267,7 @@ function spawnInteractivePtyCli(resolved, cliArgs = [], options = {}) {
           const grace = setTimeout(() => {
             child.off('close', onClose);
             resolve();
-          }, 600);
+          }, 900);
           if (typeof grace.unref === 'function') grace.unref();
           function onClose() {
             clearTimeout(grace);

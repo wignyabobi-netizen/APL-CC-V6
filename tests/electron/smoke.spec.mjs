@@ -24,7 +24,7 @@ test('Electron built artifacts exist and expose no syntax errors', () => {
 
 test(
   'Electron desktop runtime E2E verifies preload isolation, managed Bridge, secret isolation, and clean exit',
-  { skip: !hasDisplay || process.env.SKIP_ELECTRON_SMOKE === '1' },
+  { skip: !hasDisplay && !process.env.CI },
   async () => {
     const { _electron: electron } = await import('@playwright/test');
     const tempUserData = fs.mkdtempSync(path.join(os.tmpdir(), 'apl-cc-v4-electron-e2e-'));

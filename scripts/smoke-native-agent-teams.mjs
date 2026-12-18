@@ -107,10 +107,18 @@ async function main() {
       throw new Error(`Interactive Agent Teams start failed (${startRes.status}): ${errText}`);
     }
 
-    // Wait up to 35s for real teammate/PTY events
-    const deadline = Date.now() + 35_000;
+    // Wait up to 60s for >= 2 distinct native teammates and a completion event
+    const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
-      if (events.some((e) => e.type === 'claude:teammate') || events.some((e) => e.type === 'session:completed')) {
+      const distinctNames = new Set(
+        events
+          .filter((e) => e.type === 'claude:teammate' && e.teammate?.name)
+          .map((e) => String(e.teammate.name).trim().toLowerCase())
+      );
+      const hasCompletedTeammate = events.some(
+        (e) => e.type === 'claude:teammate' && e.teammate?.status === 'completed'
+      );
+      if (distinctNames.size >= 2 && (hasCompletedTeammate || events.some((e) => e.type === 'session:completed'))) {
         break;
       }
       await new Promise((r) => setTimeout(r, 500));
@@ -125,21 +133,42 @@ async function main() {
     await sseTask;
 
     const ptyChunks = events.filter((e) => e.type === 'claude:pty_data').length;
-    const teammates = events.filter((e) => e.type === 'claude:teammate').map((e) => e.teammate?.name);
-    console.log(`PTY Chunks       : ${ptyChunks}`);
-    console.log(`Teammates        : ${teammates.length > 0 ? teammates.join(', ') : '(none observed in 35s)'}`);
+    const teammateEvents = events.filter((e) => e.type === 'claude:teammate');
+    const distinctTeammates = Array.from(
+      new Set(teammateEvents.map((e) => e.teammate?.name).filter(Boolean))
+    );
+    const completedTeammates = Array.from(
+      new Set(
+        teammateEvents
+          .filter((e) => e.teammate?.status === 'completed')
+          .map((e) => e.teammate?.name)
+          .filter(Boolean)
+      )
+    );
+    console.log(`PTY Chunks          : ${ptyChunks}`);
+    console.log(`Distinct Teammates  : ${distinctTeammates.length > 0 ? distinctTeammates.join(', ') : '(none observed in 60s)'}`);
+    console.log(`Completed Teammates : ${completedTeammates.length > 0 ? completedTeammates.join(', ') : '(none observed)'}`);
+    console.log(`Active Runs Left    : ${handle.bridge.activeRuns.size}`);
 
     if (ptyChunks === 0) {
       throw new Error('Tidak ada output PTY yang diterima dari CLI Claude Code asli.');
     }
-    if (teammates.length === 0) {
-      console.log('STATUS: PARTIAL (PTY interaktif berjalan, namun event teammate belum terbentuk dalam 35 detik).');
+    if (handle.bridge.activeRuns.size !== 0) {
+      throw new Error('Proses Coordinator masih aktif setelah /stop.');
+    }
+    if (distinctTeammates.length < 2 || completedTeammates.length === 0) {
+      console.log(
+        'STATUS: PARTIAL (PTY interaktif berjalan, namun minimal 2 teammate native berbeda dan event completed belum terpenuhi dalam 60 detik).'
+      );
       process.exit(requireLive ? 1 : 0);
     }
-    console.log('STATUS: PASS (Native Claude Code Agent Teams terverifikasi live).');
+    console.log('STATUS: PASS (Minimal 2 teammate native terverifikasi, completion event valid, dan proses dibersihkan).');
   } finally {
     await handle.stop();
     fs.rmSync(tmpWs, { recursive: true, force: true });
+    if (fs.existsSync(tmpWs)) {
+      throw new Error(`Workspace sementara masih terkunci setelah sesi selesai: ${tmpWs}`);
+    }
   }
 }
 

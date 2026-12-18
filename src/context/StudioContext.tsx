@@ -107,6 +107,7 @@ import {
 } from '../utils/agentGraph';
 import {
   applyCoordinatorNdjsonDelta,
+  applyCoordinatorPermissionResolution,
   applyCoordinatorPermissionState,
   applyCoordinatorPtyOutput,
   applyCoordinatorSessionCompleted,
@@ -3938,17 +3939,23 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
               }
             }
           } else if (payload.type === 'session:permission_resolved') {
+            const wasAllowed = Boolean(payload.allow);
+            const resolvedReqId =
+              typeof payload.requestId === 'string' ? payload.requestId : undefined;
             updateConversation(convId, (c) => ({
               ...c,
-              runtimeStatus: 'running',
+              runtimeStatus: wasAllowed ? 'running' : 'error',
               pendingPermission: null,
-              currentStage: payload.allow
+              currentStage: wasAllowed
                 ? dict.runtime.stagePermApproved
                 : dict.runtime.stagePermDenied,
             }));
             if (workflowRunsRef.current[convId]) {
               commitWorkflowState(convId, (prev) =>
-                applyCoordinatorPermissionState(prev, null)
+                applyCoordinatorPermissionResolution(prev, {
+                  allow: wasAllowed,
+                  requestId: resolvedReqId,
+                })
               );
             }
           } else if (payload.type === 'session:stopped') {
@@ -4807,14 +4814,22 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
           updateConversation(convId, (c) => ({
             ...c,
             pendingPermission: null,
-            runtimeStatus: 'running',
+            runtimeStatus: allow ? 'running' : 'error',
           }));
+          if (!allow && workflowRunsRef.current[convId]) {
+            commitWorkflowState(convId, (prev) =>
+              applyCoordinatorPermissionResolution(prev, {
+                allow: false,
+                requestId,
+              })
+            );
+          }
         }
       } catch {
         showToast(t.runtime.permissionSendFailed, 'error');
       }
     },
-    [bridgeFetch, showToast, t, updateConversation]
+    [bridgeFetch, commitWorkflowState, showToast, t, updateConversation]
   );
 
   // =========================================================================

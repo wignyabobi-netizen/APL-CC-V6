@@ -683,4 +683,210 @@ test('applyCoordinatorSessionCompleted preserves awaiting-review gates and compl
   assert.equal(resumed.status, 'completed');
 });
 
+test('regression: rejects unrelated teammates, targetless completion JSON, and ambiguous stdout fallback to first running agent', () => {
+  const nodes: LiveGraphNode[] = [
+    {
+      nodeId: 'agent:project:architect',
+      kind: 'agent',
+      refId: 'a1',
+      title: 'architect',
+      subtitle: '',
+      x: 0,
+      y: 0,
+      width: 220,
+      height: 120,
+      enabled: true,
+    },
+    {
+      nodeId: 'agent:project:backend',
+      kind: 'agent',
+      refId: 'a2',
+      title: 'backend',
+      subtitle: '',
+      x: 0,
+      y: 160,
+      width: 220,
+      height: 120,
+      enabled: true,
+    },
+    {
+      nodeId: 'agent:project:frontend',
+      kind: 'agent',
+      refId: 'a3',
+      title: 'frontend',
+      subtitle: '',
+      x: 300,
+      y: 0,
+      width: 220,
+      height: 120,
+      enabled: true,
+    },
+  ];
+  const connections: WorkflowConnection[] = [
+    {
+      id: 'c1',
+      sourceNodeId: 'agent:project:architect',
+      targetNodeId: 'agent:project:frontend',
+      type: 'handoff',
+      label: 'Handoff',
+      createdBy: 'user',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  const plan = engine.compileWorkflowExecutionPlan({
+    sessionId: 'conv-strict-reg',
+    nodes,
+    connections,
+    customAgents: AGENTS,
+  });
+
+  let run = engine.initializeCoordinatorRunSteps(
+    engine.createInitialWorkflowRunState({
+      runId: 'wfr-reg',
+      plan,
+      rootGoal: 'Strict completion validation',
+    })
+  );
+
+  // 1. Unrelated teammate with generic role must NOT complete unassigned running architect
+  run = engine.applyCoordinatorTeammateEvent(run, {
+    id: 'tm-unrelated',
+    name: 'mystery-helper',
+    role: 'teammate',
+    task: 'Finished arbitrary background task',
+    status: 'completed',
+    startedAt: '10:00:01',
+    source: 'claude-code-runtime',
+  }).nextState;
+  assert.equal(run.steps['agent:project:architect'].status, 'running');
+  assert.equal(run.steps['agent:project:architect'].matchedTeammateId, null);
+
+  // 2. Ambiguous stdout / NDJSON delta without step identity or running session must NOT attribute to first running agent
+  run = engine.applyCoordinatorPtyOutput(run, '{"type":"step_completed"}\n{"status":"completed"}\nAmbiguous log line\n');
+  run = engine.applyCoordinatorNdjsonDelta(run, {
+    toolStarts: [
+      {
+        id: 'tool-1',
+        toolName: 'Read',
+        summary: 'Read unknown file',
+        status: 'running',
+        timestamp: '10:00:02',
+      },
+    ],
+    partialTextDeltas: ['Unaddressed delta'],
+  });
+  assert.equal(run.steps['agent:project:architect'].outputText, '');
+  assert.equal(run.steps['agent:project:architect'].toolCount, 0);
+
+  // 3. Even if targetless or mismatched completion JSON appears in step output, exitCode 0 rejects it
+  run = {
+    ...run,
+    steps: {
+      ...run.steps,
+      'agent:project:architect': {
+        ...run.steps['agent:project:architect'],
+        outputText:
+          '{"type":"step_completed"}\n{"status":"completed","name":"other-agent"}\n[10:00:02 @other] completed\n',
+      },
+    },
+  };
+  const finished = engine.applyCoordinatorSessionCompleted(run, 0);
+  assert.equal(finished.steps['agent:project:architect'].status, 'failed');
+  assert.equal(finished.steps['agent:project:frontend'].status, 'blocked');
+  assert.equal(finished.status, 'failed');
+});
+
+test('regression: permission denied transitions awaiting-permission node to failed and enforces halt vs continue failurePolicy', () => {
+  const buildNodes = (failurePolicy: 'halt' | 'continue'): LiveGraphNode[] => [
+    {
+      nodeId: 'agent:project:architect',
+      kind: 'agent',
+      refId: 'a1',
+      title: 'architect',
+      subtitle: '',
+      x: 0,
+      y: 0,
+      width: 220,
+      height: 120,
+      enabled: true,
+      failurePolicy,
+    },
+    {
+      nodeId: 'agent:project:backend',
+      kind: 'agent',
+      refId: 'a2',
+      title: 'backend',
+      subtitle: '',
+      x: 300,
+      y: 0,
+      width: 220,
+      height: 120,
+      enabled: true,
+    },
+  ];
+  const connections: WorkflowConnection[] = [
+    {
+      id: 'c1',
+      sourceNodeId: 'agent:project:architect',
+      targetNodeId: 'agent:project:backend',
+      type: 'handoff',
+      label: 'Handoff',
+      createdBy: 'user',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  // Halt policy: denied permission fails architect and blocks backend
+  const haltPlan = engine.compileWorkflowExecutionPlan({
+    sessionId: 'conv-deny-halt',
+    nodes: buildNodes('halt'),
+    connections,
+    customAgents: AGENTS,
+  });
+  let haltRun = engine.initializeCoordinatorRunSteps(
+    engine.createInitialWorkflowRunState({ runId: 'wfr-deny-halt', plan: haltPlan, rootGoal: 'Deny halt' })
+  );
+  haltRun = engine.applyCoordinatorPermissionState(haltRun, {
+    requestId: 'req-halt',
+    toolName: 'Bash',
+    description: 'Run command',
+    commandOrPath: 'rm -rf dist',
+  });
+  assert.equal(haltRun.steps['agent:project:architect'].status, 'awaiting-permission');
+  haltRun = engine.applyCoordinatorPermissionResolution(haltRun, {
+    allow: false,
+    requestId: 'req-halt',
+  });
+  assert.equal(haltRun.steps['agent:project:architect'].status, 'failed');
+  assert.equal(haltRun.steps['agent:project:architect'].pendingPermission, null);
+  assert.equal(haltRun.steps['agent:project:backend'].status, 'blocked');
+  assert.equal(haltRun.status, 'failed');
+
+  // Continue policy: denied permission fails architect but unblocks backend instead of blocking it
+  const contPlan = engine.compileWorkflowExecutionPlan({
+    sessionId: 'conv-deny-cont',
+    nodes: buildNodes('continue'),
+    connections,
+    customAgents: AGENTS,
+  });
+  let contRun = engine.initializeCoordinatorRunSteps(
+    engine.createInitialWorkflowRunState({ runId: 'wfr-deny-cont', plan: contPlan, rootGoal: 'Deny cont' })
+  );
+  contRun = engine.applyCoordinatorPermissionState(contRun, {
+    requestId: 'req-cont',
+    toolName: 'Bash',
+    description: 'Run optional command',
+    commandOrPath: 'echo hi',
+  });
+  contRun = engine.applyCoordinatorPermissionResolution(contRun, {
+    allow: false,
+    requestId: 'req-cont',
+  });
+  assert.equal(contRun.steps['agent:project:architect'].status, 'failed');
+  assert.notEqual(contRun.steps['agent:project:backend'].status, 'blocked');
+  assert.equal(contRun.steps['agent:project:backend'].status, 'running');
+});
+
+
 

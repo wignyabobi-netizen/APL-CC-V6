@@ -8,9 +8,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-Add-Type -TypeDefinition @"
+Add-Type -TypeDefinition @'
 using System;
-using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -18,10 +17,17 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
+public sealed class AplConPtyState {
+    public readonly object Lock = new object();
+    public IntPtr PseudoConsole = IntPtr.Zero;
+    public IntPtr JobHandle = IntPtr.Zero;
+    public IntPtr ProcessHandle = IntPtr.Zero;
+    public bool Closed = false;
+}
+
 public static class AplConPty {
     public const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
     public const uint CREATE_SUSPENDED = 0x00000004;
-    public const uint STARTF_USESTDHANDLES = 0x00000100;
     public static readonly IntPtr PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = (IntPtr)0x00020016;
     public const int JobObjectExtendedLimitInformation = 9;
     public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
@@ -241,10 +247,7 @@ public static class AplConPty {
     public static Thread StartStdinPump(
         Stream stdinStream,
         Stream ptyWriteStream,
-        IntPtr hPC,
-        IntPtr hJob,
-        IntPtr hProcess,
-        object ptyLock
+        AplConPtyState state
     ) {
         var thread = new Thread(() => {
             using (var reader = new StreamReader(stdinStream, new UTF8Encoding(false), false, 4096, true)) {
@@ -266,9 +269,11 @@ public static class AplConPty {
                             try {
                                 byte[] bytes = Convert.FromBase64String(b64);
                                 if (bytes.Length > 0) {
-                                    lock (ptyLock) {
-                                        ptyWriteStream.Write(bytes, 0, bytes.Length);
-                                        ptyWriteStream.Flush();
+                                    lock (state.Lock) {
+                                        if (!state.Closed) {
+                                            ptyWriteStream.Write(bytes, 0, bytes.Length);
+                                            ptyWriteStream.Flush();
+                                        }
                                     }
                                 }
                             } catch {
@@ -278,17 +283,19 @@ public static class AplConPty {
                     } else if (frameType == "resize") {
                         int cols = Math.Max(20, Math.Min(500, ExtractJsonInt(trimmed, "cols", 120)));
                         int rows = Math.Max(5, Math.Min(200, ExtractJsonInt(trimmed, "rows", 36)));
-                        lock (ptyLock) {
-                            if (hPC != IntPtr.Zero) {
-                                ResizePseudoConsole(hPC, new COORD((short)cols, (short)rows));
+                        lock (state.Lock) {
+                            if (!state.Closed && state.PseudoConsole != IntPtr.Zero) {
+                                ResizePseudoConsole(state.PseudoConsole, new COORD((short)cols, (short)rows));
                             }
                         }
                     } else if (frameType == "terminate") {
-                        if (hJob != IntPtr.Zero) {
-                            TerminateJobObject(hJob, 1);
-                        }
-                        if (hProcess != IntPtr.Zero) {
-                            TerminateProcess(hProcess, 1);
+                        lock (state.Lock) {
+                            if (state.JobHandle != IntPtr.Zero) {
+                                TerminateJobObject(state.JobHandle, 1);
+                            }
+                            if (state.ProcessHandle != IntPtr.Zero) {
+                                TerminateProcess(state.ProcessHandle, 1);
+                            }
                         }
                         break;
                     }
@@ -299,8 +306,21 @@ public static class AplConPty {
         thread.Start();
         return thread;
     }
+
+    public static void ClosePseudoConsoleSafe(AplConPtyState state, Stream ptyWriteStream) {
+        lock (state.Lock) {
+            state.Closed = true;
+            if (ptyWriteStream != null) {
+                try { ptyWriteStream.Dispose(); } catch {}
+            }
+            if (state.PseudoConsole != IntPtr.Zero) {
+                ClosePseudoConsole(state.PseudoConsole);
+                state.PseudoConsole = IntPtr.Zero;
+            }
+        }
+    }
 }
-"@
+'@
 
 function Quote-WinArg([string]$Arg) {
   if ($Arg -eq "") { return '""' }
@@ -330,126 +350,146 @@ $allArgs = @($Command)
 if ($CommandArgs) { $allArgs += $CommandArgs }
 $cmdLine = ($allArgs | ForEach-Object { Quote-WinArg $_ }) -join ' '
 
-$sa = New-Object AplConPty+SECURITY_ATTRIBUTES
-$sa.nLength = [System.Runtime.InteropServices.Marshal]::SizeOf($sa)
-$sa.bInheritHandle = $true
-
-$inRead = $null; $inWrite = $null
-$outRead = $null; $outWrite = $null
-if (-not [AplConPty]::CreatePipe([ref]$inRead, [ref]$inWrite, [ref]$sa, 0)) {
-  throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
-}
-if (-not [AplConPty]::CreatePipe([ref]$outRead, [ref]$outWrite, [ref]$sa, 0)) {
-  throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
-}
-
+$inRead = $null
+$inWrite = $null
+$outRead = $null
+$outWrite = $null
 $hPC = [IntPtr]::Zero
-$hr = [AplConPty]::CreatePseudoConsole((New-Object AplConPty+COORD ([int16]$Cols, [int16]$Rows)), $inRead, $outWrite, 0, [ref]$hPC)
-if ($hr -ne 0) {
-  throw (New-Object System.ComponentModel.Win32Exception($hr))
-}
-
-$inRead.Dispose()
-$outWrite.Dispose()
-
-$lpSize = [IntPtr]::Zero
-[void][AplConPty]::InitializeProcThreadAttributeList([IntPtr]::Zero, 1, 0, [ref]$lpSize)
-$attrList = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($lpSize)
-if (-not [AplConPty]::InitializeProcThreadAttributeList($attrList, 1, 0, [ref]$lpSize)) {
-  throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
-}
-if (-not [AplConPty]::UpdateProcThreadAttribute($attrList, 0, [AplConPty]::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, $hPC, [IntPtr][IntPtr]::Size, [IntPtr]::Zero, [IntPtr]::Zero)) {
-  throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
-}
-
-$hJob = [AplConPty]::CreateJobObjectW([IntPtr]::Zero, $null)
-if ($hJob -ne [IntPtr]::Zero) {
-  $jobInfo = New-Object AplConPty+JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-  $jobInfo.BasicLimitInformation.LimitFlags = [AplConPty]::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-  $jobInfoSize = [System.Runtime.InteropServices.Marshal]::SizeOf($jobInfo)
-  $jobInfoPtr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($jobInfoSize)
-  try {
-    [System.Runtime.InteropServices.Marshal]::StructureToPtr($jobInfo, $jobInfoPtr, $false)
-    [void][AplConPty]::SetInformationJobObject($hJob, [AplConPty]::JobObjectExtendedLimitInformation, $jobInfoPtr, [uint32]$jobInfoSize)
-  } finally {
-    [System.Runtime.InteropServices.Marshal]::FreeHGlobal($jobInfoPtr)
-  }
-}
-
-$si = New-Object AplConPty+STARTUPINFOEX
-$si.StartupInfo.cb = [System.Runtime.InteropServices.Marshal]::SizeOf($si)
-$si.lpAttributeList = $attrList
-
+$attrList = [IntPtr]::Zero
+$attrInitialized = $false
+$hJob = [IntPtr]::Zero
 $pi = New-Object AplConPty+PROCESS_INFORMATION
-$sbCmd = New-Object System.Text.StringBuilder($cmdLine)
-$creationFlags = [AplConPty]::EXTENDED_STARTUPINFO_PRESENT -bor [AplConPty]::CREATE_SUSPENDED
-$ok = [AplConPty]::CreateProcessW(
-  $null,
-  $sbCmd,
-  [IntPtr]::Zero,
-  [IntPtr]::Zero,
-  $false,
-  $creationFlags,
-  [IntPtr]::Zero,
-  [System.IO.Directory]::GetCurrentDirectory(),
-  [ref]$si,
-  [ref]$pi
-)
-if (-not $ok) {
-  $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
-  if ($hJob -ne [IntPtr]::Zero) { [void][AplConPty]::CloseHandle($hJob) }
-  [void][AplConPty]::ClosePseudoConsole($hPC)
-  [void][AplConPty]::DeleteProcThreadAttributeList($attrList)
-  [System.Runtime.InteropServices.Marshal]::FreeHGlobal($attrList)
-  throw (New-Object System.ComponentModel.Win32Exception($err))
-}
-
-if ($hJob -ne [IntPtr]::Zero) {
-  [void][AplConPty]::AssignProcessToJobObject($hJob, $pi.hProcess)
-}
-[void][AplConPty]::ResumeThread($pi.hThread)
-
-$ptyWriteStream = New-Object System.IO.FileStream($inWrite, [System.IO.FileAccess]::Write)
-$ptyReadStream = New-Object System.IO.FileStream($outRead, [System.IO.FileAccess]::Read)
-$stdoutStream = [Console]::OpenStandardOutput()
-$stdinStream = [Console]::OpenStandardInput()
-$ptyLock = New-Object System.Object
-
-$readerThread = [AplConPty]::StartOutputPump($ptyReadStream, $stdoutStream)
-$stdinThread = [AplConPty]::StartStdinPump($stdinStream, $ptyWriteStream, $hPC, $hJob, $pi.hProcess, $ptyLock)
-
-[void][AplConPty]::WaitForSingleObject($pi.hProcess, 0xFFFFFFFF)
-[uint32]$exitCode = 0
-[void][AplConPty]::GetExitCodeProcess($pi.hProcess, [ref]$exitCode)
-
-# Kill any remaining descendants inside the Win32 Job Object so workspace CWD locks release immediately
-if ($hJob -ne [IntPtr]::Zero) {
-  [void][AplConPty]::TerminateJobObject($hJob, $exitCode)
-}
+$ptyState = New-Object AplConPtyState
+$ptyWriteStream = $null
+$ptyReadStream = $null
+$stdoutStream = $null
+$stdinStream = $null
+$readerThread = $null
+$stdinThread = $null
+[uint32]$exitCode = 1
 
 try {
-  [System.Threading.Monitor]::Enter($ptyLock)
-  try { $ptyWriteStream.Dispose() } catch {}
-  if ($hPC -ne [IntPtr]::Zero) {
-    [AplConPty]::ClosePseudoConsole($hPC)
-    $hPC = [IntPtr]::Zero
+  $sa = New-Object AplConPty+SECURITY_ATTRIBUTES
+  $sa.nLength = [System.Runtime.InteropServices.Marshal]::SizeOf($sa)
+  $sa.bInheritHandle = $true
+
+  if (-not [AplConPty]::CreatePipe([ref]$inRead, [ref]$inWrite, [ref]$sa, 0)) {
+    throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
   }
+  if (-not [AplConPty]::CreatePipe([ref]$outRead, [ref]$outWrite, [ref]$sa, 0)) {
+    throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
+  }
+
+  $hr = [AplConPty]::CreatePseudoConsole((New-Object AplConPty+COORD ([int16]$Cols, [int16]$Rows)), $inRead, $outWrite, 0, [ref]$hPC)
+  if ($hr -ne 0) {
+    throw (New-Object System.ComponentModel.Win32Exception($hr))
+  }
+  $ptyState.PseudoConsole = $hPC
+
+  $inRead.Dispose(); $inRead = $null
+  $outWrite.Dispose(); $outWrite = $null
+
+  $lpSize = [IntPtr]::Zero
+  [void][AplConPty]::InitializeProcThreadAttributeList([IntPtr]::Zero, 1, 0, [ref]$lpSize)
+  $attrList = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($lpSize)
+  if (-not [AplConPty]::InitializeProcThreadAttributeList($attrList, 1, 0, [ref]$lpSize)) {
+    throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
+  }
+  $attrInitialized = $true
+  if (-not [AplConPty]::UpdateProcThreadAttribute($attrList, 0, [AplConPty]::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, $hPC, [IntPtr][IntPtr]::Size, [IntPtr]::Zero, [IntPtr]::Zero)) {
+    throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
+  }
+
+  $hJob = [AplConPty]::CreateJobObjectW([IntPtr]::Zero, $null)
+  if ($hJob -ne [IntPtr]::Zero) {
+    $jobInfo = New-Object AplConPty+JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    $jobInfo.BasicLimitInformation.LimitFlags = [AplConPty]::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    $jobInfoSize = [System.Runtime.InteropServices.Marshal]::SizeOf($jobInfo)
+    $jobInfoPtr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($jobInfoSize)
+    try {
+      [System.Runtime.InteropServices.Marshal]::StructureToPtr($jobInfo, $jobInfoPtr, $false)
+      [void][AplConPty]::SetInformationJobObject($hJob, [AplConPty]::JobObjectExtendedLimitInformation, $jobInfoPtr, [uint32]$jobInfoSize)
+    } finally {
+      [System.Runtime.InteropServices.Marshal]::FreeHGlobal($jobInfoPtr)
+    }
+    $ptyState.JobHandle = $hJob
+  }
+
+  $si = New-Object AplConPty+STARTUPINFOEX
+  $si.StartupInfo.cb = [System.Runtime.InteropServices.Marshal]::SizeOf($si)
+  $si.lpAttributeList = $attrList
+
+  $sbCmd = New-Object System.Text.StringBuilder($cmdLine)
+  $creationFlags = [AplConPty]::EXTENDED_STARTUPINFO_PRESENT -bor [AplConPty]::CREATE_SUSPENDED
+  $ok = [AplConPty]::CreateProcessW(
+    $null,
+    $sbCmd,
+    [IntPtr]::Zero,
+    [IntPtr]::Zero,
+    $false,
+    $creationFlags,
+    [IntPtr]::Zero,
+    [System.IO.Directory]::GetCurrentDirectory(),
+    [ref]$si,
+    [ref]$pi
+  )
+  if (-not $ok) {
+    throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
+  }
+
+  $ptyState.ProcessHandle = $pi.hProcess
+  if ($hJob -ne [IntPtr]::Zero) {
+    [void][AplConPty]::AssignProcessToJobObject($hJob, $pi.hProcess)
+  }
+  [void][AplConPty]::ResumeThread($pi.hThread)
+
+  $ptyWriteStream = New-Object System.IO.FileStream($inWrite, [System.IO.FileAccess]::Write)
+  $ptyReadStream = New-Object System.IO.FileStream($outRead, [System.IO.FileAccess]::Read)
+  $stdoutStream = [Console]::OpenStandardOutput()
+  $stdinStream = [Console]::OpenStandardInput()
+
+  $readerThread = [AplConPty]::StartOutputPump($ptyReadStream, $stdoutStream)
+  $stdinThread = [AplConPty]::StartStdinPump($stdinStream, $ptyWriteStream, $ptyState)
+
+  [void][AplConPty]::WaitForSingleObject($pi.hProcess, 0xFFFFFFFF)
+  [void][AplConPty]::GetExitCodeProcess($pi.hProcess, [ref]$exitCode)
 } finally {
-  [System.Threading.Monitor]::Exit($ptyLock)
+  # Kill any remaining descendants inside the Win32 Job Object so workspace CWD locks release immediately
+  if ($hJob -ne [IntPtr]::Zero) {
+    [void][AplConPty]::TerminateJobObject($hJob, $exitCode)
+  }
+
+  [AplConPty]::ClosePseudoConsoleSafe($ptyState, $ptyWriteStream)
+  if ($readerThread -ne $null) {
+    try { [void]$readerThread.Join(3000) } catch {}
+  }
+
+  if ($ptyReadStream -ne $null) { try { $ptyReadStream.Dispose() } catch {} }
+  if ($inWrite -ne $null) { try { $inWrite.Dispose() } catch {} }
+  if ($outRead -ne $null) { try { $outRead.Dispose() } catch {} }
+  if ($inRead -ne $null) { try { $inRead.Dispose() } catch {} }
+  if ($outWrite -ne $null) { try { $outWrite.Dispose() } catch {} }
+  if ($stdoutStream -ne $null) { try { $stdoutStream.Flush() } catch {} }
+  if ($stdinStream -ne $null) { try { $stdinStream.Dispose() } catch {} }
+  if ($stdinThread -ne $null) {
+    try { [void]$stdinThread.Join(200) } catch {}
+  }
+
+  if ($attrInitialized -and $attrList -ne [IntPtr]::Zero) {
+    [void][AplConPty]::DeleteProcThreadAttributeList($attrList)
+  }
+  if ($attrList -ne [IntPtr]::Zero) {
+    [System.Runtime.InteropServices.Marshal]::FreeHGlobal($attrList)
+  }
+  if ($pi.hThread -ne [IntPtr]::Zero) {
+    [void][AplConPty]::CloseHandle($pi.hThread)
+  }
+  if ($pi.hProcess -ne [IntPtr]::Zero) {
+    [void][AplConPty]::CloseHandle($pi.hProcess)
+  }
+  if ($hJob -ne [IntPtr]::Zero) {
+    [void][AplConPty]::CloseHandle($hJob)
+  }
 }
 
-try { [void]$readerThread.Join(3000) } catch {}
-try { $ptyReadStream.Dispose() } catch {}
-try { $inWrite.Dispose() } catch {}
-try { $outRead.Dispose() } catch {}
-try { $stdoutStream.Flush() } catch {}
-try { [void]$stdinThread.Join(200) } catch {}
-
-[void][AplConPty]::DeleteProcThreadAttributeList($attrList)
-[System.Runtime.InteropServices.Marshal]::FreeHGlobal($attrList)
-[void][AplConPty]::CloseHandle($pi.hThread)
-[void][AplConPty]::CloseHandle($pi.hProcess)
-if ($hJob -ne [IntPtr]::Zero) {
-  [void][AplConPty]::CloseHandle($hJob)
-}
 exit [int]$exitCode

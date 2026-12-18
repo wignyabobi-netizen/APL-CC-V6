@@ -475,6 +475,35 @@ export function applyWorkflowStepFailure(
     ...runState,
     steps: nextSteps,
   };
+
+  if (step && step.failurePolicy === 'continue') {
+    const ready = evaluateReadyWorkflowSteps(draft);
+    for (const gateId of ready.toPauseForReview) {
+      const g = nextSteps[gateId];
+      if (g && g.status === 'pending') {
+        nextSteps[gateId] = {
+          ...g,
+          status: 'awaiting-review',
+          stageLabel: 'Waiting for user review gate approval',
+        };
+      }
+    }
+    for (const launchId of ready.toLaunch) {
+      const s = nextSteps[launchId];
+      const compiled = draft.plan.stepById[launchId];
+      if (s && s.status === 'pending') {
+        nextSteps[launchId] = {
+          ...s,
+          status: 'running',
+          startedAt: s.startedAt || completedAt,
+          stageLabel: compiled?.agentName
+            ? `Coordinator ready · awaiting @${compiled.agentName}`
+            : 'Coordinator active',
+        };
+      }
+    }
+  }
+
   const nextStatus = computeWorkflowRunStatus(draft);
   return {
     ...draft,
@@ -782,6 +811,56 @@ function tokensMatchBoundary(candidate: string, target: string): boolean {
   );
 }
 
+const GENERIC_TEAMMATE_ROLES = new Set([
+  'teammate',
+  'subagent',
+  'worker',
+  'agent',
+  'coordinator',
+]);
+
+function matchesStepIdentifier(
+  step: WorkflowCompiledStep,
+  st: WorkflowStepRuntimeState | undefined,
+  candidateRaw: string | null | undefined
+): boolean {
+  const candNorm = normalizeMatchToken(candidateRaw);
+  const candCompact = normalizeCompactToken(candidateRaw);
+  if (!candNorm && !candCompact) return false;
+
+  const rawTrimmed = String(candidateRaw || '').trim().toLowerCase();
+  if (rawTrimmed && rawTrimmed === step.nodeId.toLowerCase()) {
+    return true;
+  }
+
+  const refs = [step.agentName, step.title, st?.matchedTeammateName].filter(
+    (v): v is string => Boolean(v && v.trim().length > 0)
+  );
+  for (const ref of refs) {
+    const refNorm = normalizeMatchToken(ref);
+    const refCompact = normalizeCompactToken(ref);
+    if (
+      (refNorm && candNorm === refNorm) ||
+      (refCompact && candCompact === refCompact) ||
+      tokensMatchBoundary(candNorm, refNorm)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function textMentionsWholeToken(haystackLower: string, needleRaw: string): boolean {
+  const needle = needleRaw.trim().toLowerCase();
+  if (!needle) return false;
+  const pattern = new RegExp(`(^|[^a-z0-9_-])${escapeRegExp(needle)}([^a-z0-9_-]|$)`, 'i');
+  return pattern.test(haystackLower);
+}
+
 function matchTeammateToStepId(
   runState: WorkflowRunState,
   teammate: RuntimeTeammateTrace
@@ -791,10 +870,11 @@ function matchTeammateToStepId(
     if (!st) return false;
     if (st.status === 'blocked' || st.status === 'stopped') return false;
     if (st.status === 'awaiting-review' && !st.gateApproved) return false;
+    if (!areStepDependenciesSatisfied(s, runState)) return false;
     return true;
   });
 
-  // 1. Exact ID match
+  // 1. Exact runtime teammate ID match
   const byId = candidates.find((s) => runState.steps[s.nodeId]?.matchedTeammateId === teammate.id);
   if (byId) return byId.nodeId;
 
@@ -802,6 +882,7 @@ function matchTeammateToStepId(
   const tmRole = normalizeMatchToken(teammate.role);
   const tmNameCompact = normalizeCompactToken(teammate.name);
   const tmRoleCompact = normalizeCompactToken(teammate.role);
+  const useRoleMatch = Boolean(tmRole && !GENERIC_TEAMMATE_ROLES.has(tmRole));
   const tmTaskLower = String(teammate.task || '').toLowerCase();
 
   const sortPriority = (a: WorkflowCompiledStep, b: WorkflowCompiledStep) => {
@@ -825,8 +906,8 @@ function matchTeammateToStepId(
       return (
         (prevNameTok && prevNameTok === tmName) ||
         (prevCompact && prevCompact === tmNameCompact) ||
-        (agentTok && (agentTok === tmName || agentTok === tmRole)) ||
-        (agentCompact && (agentCompact === tmNameCompact || agentCompact === tmRoleCompact)) ||
+        (agentTok && (agentTok === tmName || (useRoleMatch && agentTok === tmRole))) ||
+        (agentCompact && (agentCompact === tmNameCompact || (useRoleMatch && agentCompact === tmRoleCompact))) ||
         (titleTok && titleTok === tmName) ||
         (titleCompact && titleCompact === tmNameCompact)
       );
@@ -842,36 +923,28 @@ function matchTeammateToStepId(
       return (
         tokensMatchBoundary(tmName, agentTok) ||
         tokensMatchBoundary(tmName, titleTok) ||
-        tokensMatchBoundary(tmRole, agentTok)
+        (useRoleMatch && tokensMatchBoundary(tmRole, agentTok))
       );
     })
     .sort(sortPriority);
   if (boundaryMatches.length > 0) return boundaryMatches[0].nodeId;
 
-  // 3. Explicit reference inside teammate.task (nodeId, agentName, or title)
+  // 3. Explicit nodeId or whole-token identifier reference inside teammate.task
   const taskMatches = candidates
     .filter((s) => {
       if (tmTaskLower.includes(s.nodeId.toLowerCase())) return true;
-      if (s.agentName && s.agentName.length >= 2 && tmTaskLower.includes(s.agentName.toLowerCase())) return true;
-      if (s.title && s.title.length >= 3 && tmTaskLower.includes(s.title.toLowerCase())) return true;
+      if (s.agentName && s.agentName.length >= 2 && textMentionsWholeToken(tmTaskLower, s.agentName)) {
+        return true;
+      }
+      if (s.title && s.title.length >= 3 && textMentionsWholeToken(tmTaskLower, s.title)) {
+        return true;
+      }
       return false;
     })
     .sort(sortPriority);
   if (taskMatches.length > 0) return taskMatches[0].nodeId;
 
-  // 4. Conservative fallback: if there is a currently running agent step without an assigned different teammate
-  const runningUnassigned = candidates.filter((s) => {
-    const st = runState.steps[s.nodeId];
-    return (
-      s.kind === 'agent' &&
-      st?.status === 'running' &&
-      (!st.matchedTeammateId || st.matchedTeammateId === teammate.id)
-    );
-  });
-  if (runningUnassigned.length === 1) {
-    return runningUnassigned[0].nodeId;
-  }
-
+  // Never attribute an unrelated teammate event to an unassigned running step.
   return null;
 }
 
@@ -1033,17 +1106,19 @@ function findTargetStepIdsForRuntimeStream(
   if (hintLower) {
     const mentioned = runningSteps.filter((s) => {
       const tm = runState.steps[s.nodeId]?.matchedTeammateName;
-      if (tm && hintLower.includes(tm.toLowerCase())) return true;
-      if (s.agentName && hintLower.includes(s.agentName.toLowerCase())) return true;
-      if (s.title.length >= 3 && hintLower.includes(s.title.toLowerCase())) return true;
+      if (hintLower.includes(s.nodeId.toLowerCase())) return true;
+      if (tm && textMentionsWholeToken(hintLower, tm)) return true;
+      if (s.agentName && textMentionsWholeToken(hintLower, s.agentName)) return true;
+      if (s.title.length >= 3 && textMentionsWholeToken(hintLower, s.title)) return true;
       return false;
     });
     if (mentioned.length > 0) return mentioned.map((s) => s.nodeId);
   }
 
-  if (runningSteps.length === 1) return [runningSteps[0].nodeId];
+  // Only route unaddressed coordinator output to an explicitly running Main Session node;
+  // never fall back to attributing ambiguous output to an arbitrary first running agent step.
   const sessionStep = runningSteps.find((s) => s.kind === 'session');
-  return sessionStep ? [sessionStep.nodeId] : [runningSteps[0].nodeId];
+  return sessionStep ? [sessionStep.nodeId] : [];
 }
 
 export function applyCoordinatorPtyOutput(
@@ -1106,36 +1181,85 @@ export function applyCoordinatorNdjsonDelta(
   return { ...runState, steps: nextSteps };
 }
 
+export function applyCoordinatorPermissionResolution(
+  runState: WorkflowRunState,
+  options: {
+    allow: boolean;
+    requestId?: string | null;
+    nowIso?: string;
+  }
+): WorkflowRunState {
+  if (runState.status === 'stopped') return runState;
+  const nowIso = options.nowIso || new Date().toISOString();
+  const awaitingEntries = Object.entries(runState.steps).filter(
+    ([, st]) => st.status === 'awaiting-permission'
+  );
+  if (awaitingEntries.length === 0) return runState;
+
+  const targetIds = options.requestId
+    ? awaitingEntries
+        .filter(([, st]) => st.pendingPermission?.requestId === options.requestId)
+        .map(([nid]) => nid)
+    : awaitingEntries.map(([nid]) => nid);
+  const resolvedIds = targetIds.length > 0 ? targetIds : awaitingEntries.map(([nid]) => nid);
+
+  if (!options.allow) {
+    let draft = runState;
+    for (const nid of resolvedIds) {
+      draft = applyWorkflowStepFailure(draft, nid, 'Tool permission denied', nowIso);
+    }
+    return draft;
+  }
+
+  const nextSteps = { ...runState.steps };
+  for (const nid of resolvedIds) {
+    const st = nextSteps[nid];
+    if (!st || st.status !== 'awaiting-permission') continue;
+    nextSteps[nid] = {
+      ...st,
+      status: 'running',
+      pendingPermission: null,
+      errorText: null,
+      stageLabel: 'Permission granted · resuming',
+    };
+  }
+  const draft: WorkflowRunState = {
+    ...runState,
+    steps: nextSteps,
+  };
+  return {
+    ...draft,
+    status: computeWorkflowRunStatus(draft),
+  };
+}
+
 export function applyCoordinatorPermissionState(
   runState: WorkflowRunState,
   permissionRequest: PermissionPromptRequest | null
 ): WorkflowRunState {
   if (runState.status === 'stopped') return runState;
+  if (!permissionRequest) {
+    return applyCoordinatorPermissionResolution(runState, { allow: true });
+  }
+
   const nextSteps = { ...runState.steps };
-  if (permissionRequest) {
-    const targets = findTargetStepIdsForRuntimeStream(
-      runState,
-      permissionRequest.description || permissionRequest.toolName
-    );
-    const firstId = targets[0] || runState.plan.steps.find((s) => nextSteps[s.nodeId]?.status === 'running')?.nodeId;
-    if (firstId && nextSteps[firstId]) {
-      nextSteps[firstId] = {
-        ...nextSteps[firstId],
-        status: 'awaiting-permission',
-        pendingPermission: permissionRequest,
-        stageLabel: permissionRequest.description || 'Awaiting tool permission',
-      };
-    }
-  } else {
-    for (const [nid, st] of Object.entries(nextSteps)) {
-      if (st.status === 'awaiting-permission') {
-        nextSteps[nid] = {
-          ...st,
-          status: 'running',
-          pendingPermission: null,
-        };
-      }
-    }
+  const runningSteps = runState.plan.steps.filter(
+    (s) => nextSteps[s.nodeId]?.status === 'running'
+  );
+  const targets = findTargetStepIdsForRuntimeStream(
+    runState,
+    permissionRequest.description || permissionRequest.commandOrPath || permissionRequest.toolName
+  );
+  const targetId =
+    targets[0] ||
+    (runningSteps.length === 1 ? runningSteps[0].nodeId : undefined);
+  if (targetId && nextSteps[targetId]) {
+    nextSteps[targetId] = {
+      ...nextSteps[targetId],
+      status: 'awaiting-permission',
+      pendingPermission: permissionRequest,
+      stageLabel: permissionRequest.description || 'Awaiting tool permission',
+    };
   }
   return {
     ...runState,
@@ -1223,41 +1347,55 @@ function hasStructuredStepCompletionProof(
   if (!output) return false;
 
   const lines = output.split(/\r?\n/);
-  const identifiers = [step.nodeId, step.agentName, step.title]
-    .filter((v): v is string => Boolean(v && v.trim().length >= 2))
-    .map((v) => v.trim().toLowerCase());
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
-    // Explicit teammate completion trace recorded for this step
-    if (/^\[[^\]]+@[^\]]+\]/.test(trimmed) && /\b(completed|finished|done|deliverable ready)\b/i.test(trimmed)) {
-      return true;
-    }
-
-    // Explicit CLI/coordinator completion line mentioning this step
+    // Explicit teammate completion trace recorded for THIS step's matching identity
+    const traceMatch = trimmed.match(/^\[[^\]]+@([^\]]+)\]\s*(.+)$/);
     if (
-      /^(?:teammate\s+@?[a-z0-9._-]+\s+(?:completed|finished)|\[step\s+completed\]|\[workflow\s+step\s+completed\])/i.test(trimmed) &&
-      identifiers.some((id) => trimmed.toLowerCase().includes(id))
+      traceMatch &&
+      /\b(completed|finished|done|deliverable ready)\b/i.test(traceMatch[2]) &&
+      matchesStepIdentifier(step, st, traceMatch[1])
     ) {
       return true;
     }
 
-    // Structured JSON line confirming completion for this step
+    // Explicit CLI/coordinator teammate completion line matching THIS step's identity
+    const cliTeammateMatch = trimmed.match(
+      /^teammate\s+@?([a-z0-9._-]+)\s+(?:completed|finished)\b/i
+    );
+    if (cliTeammateMatch && matchesStepIdentifier(step, st, cliTeammateMatch[1])) {
+      return true;
+    }
+
+    // Explicit [step completed] / [workflow step completed] tag targeting THIS step
+    const stepTagMatch = trimmed.match(
+      /^\[(?:workflow\s+)?step\s+completed\]\s*[:@-]?\s*([a-z0-9._:-]+(?:\s+[a-z0-9._:-]+)*)?/i
+    );
+    if (stepTagMatch && stepTagMatch[1] && matchesStepIdentifier(step, st, stepTagMatch[1])) {
+      return true;
+    }
+
+    // Structured JSON line confirming completion — MUST carry a valid matching target identifier
     if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
       try {
         const parsed = JSON.parse(trimmed) as Record<string, unknown>;
         const status = typeof parsed.status === 'string' ? parsed.status.toLowerCase() : '';
         const type = typeof parsed.type === 'string' ? parsed.type.toLowerCase() : '';
-        const targetRef = String(
-          parsed.nodeId || parsed.stepId || parsed.name || parsed.teammate || parsed.agent || ''
-        )
-          .trim()
-          .toLowerCase();
+        const targetRefRaw =
+          parsed.nodeId ??
+          parsed.stepId ??
+          parsed.name ??
+          parsed.teammate ??
+          parsed.agent ??
+          '';
+        const targetRef = typeof targetRefRaw === 'string' ? targetRefRaw.trim() : '';
         if (
+          targetRef &&
           (status === 'completed' || type === 'teammate_completed' || type === 'step_completed') &&
-          (!targetRef || identifiers.some((id) => id === targetRef || targetRef.includes(id)))
+          matchesStepIdentifier(step, st, targetRef)
         ) {
           return true;
         }
