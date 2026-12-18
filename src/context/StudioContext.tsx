@@ -113,11 +113,13 @@ import {
   applyCoordinatorSessionError,
   applyCoordinatorSessionStopped,
   applyCoordinatorTeammateEvent,
+  applyWorkflowStepFailure,
   approveWorkflowReviewGate,
   buildCoordinatorGateApprovalPrompt,
   buildCoordinatorRetryPrompt,
   buildCoordinatorWorkflowPrompt,
   compileWorkflowExecutionPlan,
+  computeWorkflowRunStatus,
   createInitialWorkflowRunState,
   initializeCoordinatorRunSteps,
   rejectWorkflowReviewGate,
@@ -3768,13 +3770,75 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
               };
             });
             if (workflowRunsRef.current[convId]) {
-              commitWorkflowState(convId, (prev) => {
+              let pausedGateTitle: string | null = null;
+              const updatedWf = commitWorkflowState(convId, (prev) => {
                 let next = applyCoordinatorNdjsonDelta(prev, delta);
+                for (const sub of delta.nativeSubagents || []) {
+                  const subRes = applyCoordinatorTeammateEvent(
+                    next,
+                    {
+                      id: sub.id,
+                      name: sub.name,
+                      role: 'subagent',
+                      task: sub.description || 'Executing subagent task',
+                      status: sub.status === 'completed' ? 'completed' : 'running',
+                      startedAt: sub.startedAt || ts,
+                      source: 'claude-code-runtime',
+                    },
+                    ts
+                  );
+                  next = subRes.nextState;
+                  if (subRes.newlyPausedGateIds.length > 0 && !pausedGateTitle) {
+                    pausedGateTitle =
+                      next.plan.stepById[subRes.newlyPausedGateIds[0]]?.title ||
+                      subRes.newlyPausedGateIds[0];
+                  }
+                }
+                const currentConv = conversationsRef.current.find((c) => c.id === convId);
+                for (const done of delta.toolCompletions || []) {
+                  const matchedSub =
+                    delta.nativeSubagents.find((s) => s.id === done.id) ||
+                    currentConv?.nativeSubagents.find((s) => s.id === done.id);
+                  const matchedStep = Object.values(next.steps).find(
+                    (st) => st.matchedTeammateId === done.id
+                  );
+                  if (matchedSub || matchedStep) {
+                    const doneRes = applyCoordinatorTeammateEvent(
+                      next,
+                      {
+                        id: done.id,
+                        name:
+                          matchedSub?.name ||
+                          matchedStep?.matchedTeammateName ||
+                          done.summary ||
+                          'subagent',
+                        role: 'subagent',
+                        task: done.resultText || done.summary || 'Completed',
+                        status: done.isError ? 'error' : 'completed',
+                        startedAt: ts,
+                        source: 'claude-code-runtime',
+                      },
+                      ts
+                    );
+                    next = doneRes.nextState;
+                    if (doneRes.newlyPausedGateIds.length > 0 && !pausedGateTitle) {
+                      pausedGateTitle =
+                        next.plan.stepById[doneRes.newlyPausedGateIds[0]]?.title ||
+                        doneRes.newlyPausedGateIds[0];
+                    }
+                  }
+                }
                 if (delta.permissionRequest) {
                   next = applyCoordinatorPermissionState(next, delta.permissionRequest);
                 }
                 return next;
               });
+              if (pausedGateTitle) {
+                showToast(`${dict.agentMap.workflowStepAwaitingReview}: ${pausedGateTitle}`, 'info');
+              }
+              if (updatedWf?.status === 'completed') {
+                showToast(dict.runtime.workflowCompletedToast, 'success');
+              }
             }
           } else if (payload.type === 'claude:stdout' && payload.text) {
             updateConversation(convId, (c) => ({
@@ -5192,7 +5256,10 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
       commitWorkflowState(sessionId, (prev) => {
         const st = prev.steps[nodeId];
         if (!st) return prev;
-        return {
+        if (!allow) {
+          return applyWorkflowStepFailure(prev, nodeId, 'Tool permission denied');
+        }
+        const draft: WorkflowRunState = {
           ...prev,
           steps: {
             ...prev.steps,
@@ -5200,8 +5267,13 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
               ...st,
               status: 'running',
               pendingPermission: null,
+              errorText: null,
             },
           },
+        };
+        return {
+          ...draft,
+          status: computeWorkflowRunStatus(draft),
         };
       });
     },

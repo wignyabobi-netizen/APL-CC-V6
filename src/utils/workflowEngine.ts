@@ -427,11 +427,15 @@ export function computeWorkflowRunStatus(
   const hasReview = states.some((s) => s.status === 'awaiting-review');
   const hasPending = states.some((s) => s.status === 'pending');
   const hasFailed = states.some((s) => s.status === 'failed');
+  const hasStopped = states.some((s) => s.status === 'stopped');
+  const hasBlocked = states.some((s) => s.status === 'blocked');
 
   if (hasRunning) return 'running';
   if (hasReview) return 'paused-review';
   if (hasPending) return 'running';
   if (hasFailed) return 'failed';
+  if (hasStopped) return 'stopped';
+  if (hasBlocked) return 'failed';
   return 'completed';
 }
 
@@ -758,6 +762,26 @@ function normalizeMatchToken(raw: string | null | undefined): string {
     .replace(/[^a-z0-9_-]/g, '');
 }
 
+function normalizeCompactToken(raw: string | null | undefined): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@/, '')
+    .replace(/[^a-z0-9]/g, '');
+}
+
+function tokensMatchBoundary(candidate: string, target: string): boolean {
+  if (!candidate || !target) return false;
+  if (candidate === target) return true;
+  if (target.length < 3) return false;
+  return (
+    candidate.startsWith(`${target}-`) ||
+    candidate.startsWith(`${target}_`) ||
+    candidate.endsWith(`-${target}`) ||
+    candidate.endsWith(`_${target}`)
+  );
+}
+
 function matchTeammateToStepId(
   runState: WorkflowRunState,
   teammate: RuntimeTeammateTrace
@@ -776,6 +800,8 @@ function matchTeammateToStepId(
 
   const tmName = normalizeMatchToken(teammate.name);
   const tmRole = normalizeMatchToken(teammate.role);
+  const tmNameCompact = normalizeCompactToken(teammate.name);
+  const tmRoleCompact = normalizeCompactToken(teammate.role);
   const tmTaskLower = String(teammate.task || '').toLowerCase();
 
   const sortPriority = (a: WorkflowCompiledStep, b: WorkflowCompiledStep) => {
@@ -786,21 +812,41 @@ function matchTeammateToStepId(
     return rank(sa) - rank(sb) || a.orderIndex - b.orderIndex;
   };
 
-  // 2. Direct agentName / title / matchedTeammateName match
+  // 2. Direct agentName / title / matchedTeammateName match (exact or compact alphanumeric)
   const directMatches = candidates
     .filter((s) => {
       const st = runState.steps[s.nodeId];
       const agentTok = normalizeMatchToken(s.agentName);
       const titleTok = normalizeMatchToken(s.title);
       const prevNameTok = normalizeMatchToken(st?.matchedTeammateName);
+      const agentCompact = normalizeCompactToken(s.agentName);
+      const titleCompact = normalizeCompactToken(s.title);
+      const prevCompact = normalizeCompactToken(st?.matchedTeammateName);
       return (
         (prevNameTok && prevNameTok === tmName) ||
+        (prevCompact && prevCompact === tmNameCompact) ||
         (agentTok && (agentTok === tmName || agentTok === tmRole)) ||
-        (titleTok && titleTok === tmName)
+        (agentCompact && (agentCompact === tmNameCompact || agentCompact === tmRoleCompact)) ||
+        (titleTok && titleTok === tmName) ||
+        (titleCompact && titleCompact === tmNameCompact)
       );
     })
     .sort(sortPriority);
   if (directMatches.length > 0) return directMatches[0].nodeId;
+
+  // 2b. Hyphen/underscore boundary suffix/prefix match (e.g. planner-1, subagent_planner)
+  const boundaryMatches = candidates
+    .filter((s) => {
+      const agentTok = normalizeMatchToken(s.agentName);
+      const titleTok = normalizeMatchToken(s.title);
+      return (
+        tokensMatchBoundary(tmName, agentTok) ||
+        tokensMatchBoundary(tmName, titleTok) ||
+        tokensMatchBoundary(tmRole, agentTok)
+      );
+    })
+    .sort(sortPriority);
+  if (boundaryMatches.length > 0) return boundaryMatches[0].nodeId;
 
   // 3. Explicit reference inside teammate.task (nodeId, agentName, or title)
   const taskMatches = candidates
@@ -849,7 +895,7 @@ export function applyCoordinatorTeammateEvent(
     return { nextState: runState, newlyPausedGateIds: [] };
   }
 
-  if (teammate.status === 'error') {
+  if (teammate.status === 'error' || (teammate.status as string) === 'failed') {
     const failedState = applyWorkflowStepFailure(
       runState,
       targetStepId,
@@ -894,13 +940,32 @@ export function applyCoordinatorTeammateEvent(
       stageLabel: `${teammate.name}: stopped`,
       outputText: nextOutput,
     };
+    const stoppedCompiled = runState.plan.stepById[targetStepId];
+    if (stoppedCompiled && stoppedCompiled.failurePolicy !== 'continue') {
+      for (const downId of collectTransitiveDownstreamIds(runState.plan, targetStepId)) {
+        const downState = nextSteps[downId];
+        if (downState && (downState.status === 'pending' || downState.status === 'awaiting-review')) {
+          nextSteps[downId] = {
+            ...downState,
+            status: 'blocked',
+            stageLabel: `Blocked by stopped step: ${stoppedCompiled.title}`,
+          };
+        }
+      }
+    }
   } else {
-    // running or idle
+    // running or idle: never clobber completed or awaiting-permission state
+    const preservedStatus =
+      existing.status === 'completed'
+        ? 'completed'
+        : existing.status === 'awaiting-permission'
+          ? 'awaiting-permission'
+          : 'running';
     nextSteps[targetStepId] = {
       ...existing,
       matchedTeammateId: teammate.id,
       matchedTeammateName: teammate.name,
-      status: existing.status === 'completed' ? 'completed' : 'running',
+      status: preservedStatus,
       startedAt: existing.startedAt || nowIso,
       stageLabel: `${teammate.name}: ${teammate.task || teammate.status}`,
       outputText: nextOutput,
@@ -947,7 +1012,7 @@ export function applyCoordinatorTeammateEvent(
       ...draft,
       status: nextStatus,
       completedAt:
-        nextStatus === 'completed' || nextStatus === 'failed'
+        nextStatus === 'completed' || nextStatus === 'failed' || nextStatus === 'stopped'
           ? draft.completedAt || nowIso
           : null,
     },
@@ -1135,6 +1200,104 @@ export function applyCoordinatorSessionError(
   return draft;
 }
 
+function areStepDependenciesSatisfied(
+  step: WorkflowCompiledStep,
+  runState: WorkflowRunState
+): boolean {
+  for (const depId of step.dependsOn) {
+    const depState = runState.steps[depId];
+    const depCompiled = runState.plan.stepById[depId];
+    if (!depState) return false;
+    if (depState.status === 'completed') continue;
+    if (depState.status === 'failed' && depCompiled?.failurePolicy === 'continue') continue;
+    return false;
+  }
+  return true;
+}
+
+function hasStructuredStepCompletionProof(
+  step: WorkflowCompiledStep,
+  st: WorkflowStepRuntimeState
+): boolean {
+  const output = st.outputText.trim();
+  if (!output) return false;
+
+  const lines = output.split(/\r?\n/);
+  const identifiers = [step.nodeId, step.agentName, step.title]
+    .filter((v): v is string => Boolean(v && v.trim().length >= 2))
+    .map((v) => v.trim().toLowerCase());
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    // Explicit teammate completion trace recorded for this step
+    if (/^\[[^\]]+@[^\]]+\]/.test(trimmed) && /\b(completed|finished|done|deliverable ready)\b/i.test(trimmed)) {
+      return true;
+    }
+
+    // Explicit CLI/coordinator completion line mentioning this step
+    if (
+      /^(?:teammate\s+@?[a-z0-9._-]+\s+(?:completed|finished)|\[step\s+completed\]|\[workflow\s+step\s+completed\])/i.test(trimmed) &&
+      identifiers.some((id) => trimmed.toLowerCase().includes(id))
+    ) {
+      return true;
+    }
+
+    // Structured JSON line confirming completion for this step
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        const status = typeof parsed.status === 'string' ? parsed.status.toLowerCase() : '';
+        const type = typeof parsed.type === 'string' ? parsed.type.toLowerCase() : '';
+        const targetRef = String(
+          parsed.nodeId || parsed.stepId || parsed.name || parsed.teammate || parsed.agent || ''
+        )
+          .trim()
+          .toLowerCase();
+        if (
+          (status === 'completed' || type === 'teammate_completed' || type === 'step_completed') &&
+          (!targetRef || identifiers.some((id) => id === targetRef || targetRef.includes(id)))
+        ) {
+          return true;
+        }
+      } catch {
+        // Ignore non-JSON lines
+      }
+    }
+  }
+  return false;
+}
+
+function hasValidatedStepCompletionProof(
+  step: WorkflowCompiledStep,
+  st: WorkflowStepRuntimeState,
+  runState: WorkflowRunState
+): boolean {
+  if (st.status !== 'running') return false;
+  if (!areStepDependenciesSatisfied(step, runState)) return false;
+
+  if (step.kind === 'session') {
+    return st.outputText.trim().length > 0 || st.toolCount > 0 || st.fileChangesCount > 0;
+  }
+
+  const stepKind: string = step.kind;
+  if (stepKind === 'skill' || stepKind === 'mcp') {
+    return (
+      st.toolCount > 0 ||
+      st.fileChangesCount > 0 ||
+      hasStructuredStepCompletionProof(step, st)
+    );
+  }
+
+  // Agent nodes require either runtime teammate completion (handled on teammate event)
+  // or validated coordination/deliverable proof — never blind exitCode === 0 completion.
+  if (st.matchedTeammateId) {
+    return hasStructuredStepCompletionProof(step, st);
+  }
+  return hasStructuredStepCompletionProof(step, st);
+}
+
 export function applyCoordinatorSessionCompleted(
   runState: WorkflowRunState,
   exitCode: number | null | undefined,
@@ -1149,27 +1312,57 @@ export function applyCoordinatorSessionCompleted(
     );
   }
 
-  let nextSteps = { ...runState.steps };
-  for (const step of runState.plan.steps) {
-    const st = nextSteps[step.nodeId];
+  let draft: WorkflowRunState = {
+    ...runState,
+    steps: { ...runState.steps },
+  };
+
+  for (const step of draft.plan.steps) {
+    const st = draft.steps[step.nodeId];
     if (!st) continue;
-    if (st.status === 'running' || st.status === 'awaiting-permission') {
-      nextSteps[step.nodeId] = {
-        ...st,
-        status: 'completed',
-        pendingPermission: null,
-        completedAt: st.completedAt || nowIso,
-        stageLabel: 'Completed by Main Claude Coordinator',
-      };
+
+    if (st.status === 'awaiting-permission') {
+      draft = applyWorkflowStepFailure(
+        draft,
+        step.nodeId,
+        'Main Claude Coordinator exited before tool permission was resolved',
+        nowIso
+      );
+      continue;
+    }
+
+    if (st.status === 'running') {
+      if (hasValidatedStepCompletionProof(step, st, draft)) {
+        draft = {
+          ...draft,
+          steps: {
+            ...draft.steps,
+            [step.nodeId]: {
+              ...st,
+              status: 'completed',
+              pendingPermission: null,
+              startedAt: st.startedAt || nowIso,
+              completedAt: st.completedAt || nowIso,
+              stageLabel:
+                step.kind === 'session'
+                  ? 'Completed by Main Claude Coordinator'
+                  : 'Completed with validated coordination proof',
+            },
+          },
+        };
+      } else {
+        draft = applyWorkflowStepFailure(
+          draft,
+          step.nodeId,
+          'Main Claude Coordinator exited without verified completion proof for this step',
+          nowIso
+        );
+      }
     }
   }
 
-  let draft: WorkflowRunState = {
-    ...runState,
-    steps: nextSteps,
-  };
-
-  // Promote any newly unblocked Review Gate instead of falsely skipping or marking completed
+  // Promote any newly unblocked Review Gate instead of falsely skipping or marking completed;
+  // fail ready non-gate pending steps since coordinator exited before executing them.
   const evalAfterExit = evaluateReadyWorkflowSteps(draft);
   for (const gateId of evalAfterExit.toPauseForReview) {
     const g = draft.steps[gateId];
@@ -1181,13 +1374,24 @@ export function applyCoordinatorSessionCompleted(
       };
     }
   }
+  for (const unlaunchedId of evalAfterExit.toLaunch) {
+    const s = draft.steps[unlaunchedId];
+    if (s && s.status === 'pending') {
+      draft = applyWorkflowStepFailure(
+        draft,
+        unlaunchedId,
+        'Main Claude Coordinator exited before executing this downstream step',
+        nowIso
+      );
+    }
+  }
 
   const nextStatus = computeWorkflowRunStatus(draft);
   return {
     ...draft,
     status: nextStatus,
     completedAt:
-      nextStatus === 'completed' || nextStatus === 'failed'
+      nextStatus === 'completed' || nextStatus === 'failed' || nextStatus === 'stopped'
         ? draft.completedAt || nowIso
         : null,
   };

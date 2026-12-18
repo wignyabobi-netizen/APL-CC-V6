@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CustomAgentProfile, WorkflowConnection } from '../types/studio';
 import { LiveGraphNode } from './agentGraph';
+import * as engine from './workflowEngine';
 import {
   applyWorkflowStepFailure,
   approveWorkflowReviewGate,
@@ -524,4 +525,162 @@ test('Main Claude Coordinator workflow compiles full plan and synchronizes stric
   assert.doesNotMatch(ctxSrc, /launchWorkflowStep/);
   assert.doesNotMatch(ctxSrc, /workflowStepEsRef/);
 });
+
+test('applyCoordinatorSessionCompleted never marks unverified running or awaiting-permission nodes completed on exitCode 0', () => {
+  const nodes: LiveGraphNode[] = [
+    {
+      nodeId: 'agent:project:architect',
+      kind: 'agent',
+      refId: 'a1',
+      title: 'architect',
+      subtitle: '',
+      x: 0,
+      y: 0,
+      width: 220,
+      height: 120,
+      enabled: true,
+    },
+    {
+      nodeId: 'agent:project:backend',
+      kind: 'agent',
+      refId: 'a2',
+      title: 'backend',
+      subtitle: '',
+      x: 300,
+      y: 0,
+      width: 220,
+      height: 120,
+      enabled: true,
+    },
+  ];
+  const connections: WorkflowConnection[] = [
+    {
+      id: 'c1',
+      sourceNodeId: 'agent:project:architect',
+      targetNodeId: 'agent:project:backend',
+      type: 'handoff',
+      label: 'Handoff',
+      createdBy: 'user',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  const plan = engine.compileWorkflowExecutionPlan({
+    sessionId: 'conv-strict-exit',
+    nodes,
+    connections,
+    customAgents: AGENTS,
+  });
+
+  // Case 1: exitCode 0 with zero teammate completion evidence must NOT complete architect
+  let run = engine.initializeCoordinatorRunSteps(
+    engine.createInitialWorkflowRunState({
+      runId: 'wfr-unverified',
+      plan,
+      rootGoal: 'Verify completion proof',
+    })
+  );
+  run = engine.applyCoordinatorPtyOutput(run, 'Random generic coordinator stdout without completion proof');
+  const finishedUnverified = engine.applyCoordinatorSessionCompleted(run, 0);
+  assert.equal(finishedUnverified.steps['agent:project:architect'].status, 'failed');
+  assert.equal(finishedUnverified.steps['agent:project:backend'].status, 'blocked');
+  assert.equal(finishedUnverified.status, 'failed');
+
+  // Case 2: awaiting-permission at exitCode 0 must fail and block downstream
+  let runPerm = engine.initializeCoordinatorRunSteps(
+    engine.createInitialWorkflowRunState({
+      runId: 'wfr-perm-exit',
+      plan,
+      rootGoal: 'Verify permission exit',
+    })
+  );
+  runPerm = engine.applyCoordinatorPermissionState(runPerm, {
+    requestId: 'perm-1',
+    toolName: 'Bash',
+    description: 'Run tests',
+    commandOrPath: 'npm test',
+  });
+  assert.equal(runPerm.steps['agent:project:architect'].status, 'awaiting-permission');
+  const finishedPerm = engine.applyCoordinatorSessionCompleted(runPerm, 0);
+  assert.equal(finishedPerm.steps['agent:project:architect'].status, 'failed');
+  assert.equal(finishedPerm.steps['agent:project:backend'].status, 'blocked');
+  assert.equal(finishedPerm.status, 'failed');
+});
+
+test('applyCoordinatorSessionCompleted preserves awaiting-review gates and completes validated session nodes', () => {
+  const nodes: LiveGraphNode[] = [
+    {
+      nodeId: 'session:conv-mix',
+      kind: 'session',
+      refId: 'conv-mix',
+      title: 'Main Session',
+      subtitle: '',
+      x: 0,
+      y: 0,
+      width: 220,
+      height: 120,
+      enabled: true,
+    },
+    {
+      nodeId: 'agent:project:reviewer',
+      kind: 'agent',
+      refId: 'a4',
+      title: 'Code Reviewer',
+      subtitle: '',
+      x: 300,
+      y: 0,
+      width: 220,
+      height: 120,
+      enabled: true,
+      reviewGate: true,
+    },
+  ];
+  const connections: WorkflowConnection[] = [
+    {
+      id: 'c1',
+      sourceNodeId: 'session:conv-mix',
+      targetNodeId: 'agent:project:reviewer',
+      type: 'handoff',
+      label: 'Review',
+      reviewGate: true,
+      createdBy: 'user',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  const plan = engine.compileWorkflowExecutionPlan({
+    sessionId: 'conv-mix',
+    nodes,
+    connections,
+    customAgents: AGENTS,
+  });
+
+  let run = engine.initializeCoordinatorRunSteps(
+    engine.createInitialWorkflowRunState({
+      runId: 'wfr-mix',
+      plan,
+      rootGoal: 'Coordinate and pause for review',
+    })
+  );
+  run = engine.applyCoordinatorPtyOutput(run, 'Coordinator prepared plan and files');
+  const paused = engine.applyCoordinatorSessionCompleted(run, 0);
+  assert.equal(paused.steps['session:conv-mix'].status, 'completed');
+  assert.equal(paused.steps['agent:project:reviewer'].status, 'awaiting-review');
+  assert.equal(paused.status, 'paused-review');
+
+  // After gate approval, hyphenated/spaced teammate name ("code-reviewer" -> "Code Reviewer") completes workflow
+  let resumed = approveWorkflowReviewGate(paused, 'agent:project:reviewer');
+  resumed = engine.applyCoordinatorTeammateEvent(resumed, {
+    id: 'tm-cr',
+    name: 'code-reviewer',
+    role: 'teammate',
+    task: 'Completed review',
+    status: 'completed',
+    startedAt: '10:05:00',
+    source: 'claude-code-runtime',
+  }).nextState;
+  assert.equal(resumed.steps['agent:project:reviewer'].status, 'completed');
+  assert.equal(resumed.status, 'completed');
+});
+
 
