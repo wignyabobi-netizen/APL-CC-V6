@@ -4,6 +4,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
+const { StringDecoder } = require('string_decoder');
 const express = require('express');
 const cors = require('cors');
 const { WebSocketServer, WebSocket } = require('ws');
@@ -19,6 +20,7 @@ const {
   inspectPtySupport,
   spawnInteractivePtyCli,
   stripAnsiSequences,
+  createAnsiChunkStripper,
 } = require('./ptyRunner');
 const { maskToken, createBridgeLogger } = require('./logger');
 
@@ -3195,9 +3197,14 @@ function createBridgeApp(options = {}) {
 
     const initialPromptText = typeof prompt === 'string' ? prompt.trim() : '';
     let initialPromptDispatched = !initialPromptText;
+    let initialPromptTimer = null;
     const dispatchInitialPrompt = () => {
       if (initialPromptDispatched) return;
       initialPromptDispatched = true;
+      if (initialPromptTimer) {
+        clearTimeout(initialPromptTimer);
+        initialPromptTimer = null;
+      }
       const normalized = initialPromptText.replace(/\r\n/g, '\n');
       const payload = normalized.endsWith('\r') || normalized.endsWith('\n')
         ? normalized
@@ -3205,7 +3212,7 @@ function createBridgeApp(options = {}) {
       ptyHandle.writeInput(payload);
     };
 
-    const initialPromptTimer = initialPromptText
+    initialPromptTimer = initialPromptText
       ? setTimeout(() => {
           dispatchInitialPrompt();
         }, 350)
@@ -3222,6 +3229,7 @@ function createBridgeApp(options = {}) {
       timeoutTimer,
       teamsWatchTimer,
       initialPromptTimer,
+      dispatchInitialPrompt,
       closePromise,
       agentTeams: Boolean(agentTeams),
       cwd: dirCheck.resolved,
@@ -3242,20 +3250,39 @@ function createBridgeApp(options = {}) {
       ptyBackend: ptyHandle.backend,
     });
 
+    const utf8Decoder = new StringDecoder('utf8');
+    const ansiStripper = createAnsiChunkStripper();
     let lineBuffer = '';
     let capturedSessionId = claudeSessionId || null;
 
+    const emitParsedInteractiveLine = (rawLine) => {
+      const parsed = parseInteractiveTeamLine(rawLine, knownTeammatesMap);
+      if (!parsed) return;
+      if (parsed.kind === 'session_id') {
+        capturedSessionId = parsed.sessionId;
+      } else if (parsed.kind === 'teammate') {
+        broadcastToConversation(conversationId, {
+          type: 'claude:teammate',
+          teammate: parsed.teammate,
+        });
+      } else if (parsed.kind === 'permission') {
+        broadcastToConversation(conversationId, {
+          type: 'claude:interactive_permission',
+          permissionRequest: parsed.permissionRequest,
+        });
+      }
+    };
+
     ptyHandle.child.stdout.on('data', (chunk) => {
       if (!initialPromptDispatched) {
-        if (initialPromptTimer) clearTimeout(initialPromptTimer);
         dispatchInitialPrompt();
       }
-      const rawText = chunk.toString('utf8');
+      const rawText = utf8Decoder.write(chunk);
       let safeRaw = rawText;
       for (const tok of acceptedTokens) {
         if (tok) safeRaw = safeRaw.split(tok).join('[REDACTED]');
       }
-      const cleanText = stripAnsiSequences(safeRaw);
+      const cleanText = ansiStripper.push(safeRaw);
       broadcastToConversation(conversationId, {
         type: 'claude:pty_data',
         data: safeRaw,
@@ -3266,21 +3293,7 @@ function createBridgeApp(options = {}) {
       const lines = lineBuffer.split('\n');
       lineBuffer = lines.pop() || '';
       for (const line of lines) {
-        const parsed = parseInteractiveTeamLine(line, knownTeammatesMap);
-        if (!parsed) continue;
-        if (parsed.kind === 'session_id') {
-          capturedSessionId = parsed.sessionId;
-        } else if (parsed.kind === 'teammate') {
-          broadcastToConversation(conversationId, {
-            type: 'claude:teammate',
-            teammate: parsed.teammate,
-          });
-        } else if (parsed.kind === 'permission') {
-          broadcastToConversation(conversationId, {
-            type: 'claude:interactive_permission',
-            permissionRequest: parsed.permissionRequest,
-          });
-        }
+        emitParsedInteractiveLine(line);
       }
     });
 
@@ -3297,7 +3310,10 @@ function createBridgeApp(options = {}) {
 
     const cleanupInteractive = () => {
       const active = activeRuns.get(conversationId);
-      if (initialPromptTimer) clearTimeout(initialPromptTimer);
+      if (initialPromptTimer) {
+        clearTimeout(initialPromptTimer);
+        initialPromptTimer = null;
+      }
       if (active && active.child === ptyHandle.child) {
         clearTimeout(active.timeoutTimer);
         if (active.teamsWatchTimer) clearInterval(active.teamsWatchTimer);
@@ -3310,18 +3326,25 @@ function createBridgeApp(options = {}) {
 
     ptyHandle.child.on('close', (code, signal) => {
       cleanupInteractive();
+      const trailingRaw = utf8Decoder.end();
+      const trailingClean = ansiStripper.flush(trailingRaw);
+      if (trailingClean) {
+        broadcastToConversation(conversationId, {
+          type: 'claude:pty_data',
+          data: trailingRaw,
+          cleanText: trailingClean,
+        });
+        lineBuffer += trailingClean;
+      }
+      const finalLines = lineBuffer.split('\n');
+      lineBuffer = '';
+      for (const line of finalLines) {
+        if (line.trim()) emitParsedInteractiveLine(line);
+      }
+
       const diskUpdates = scanTeamDiskArtifacts(dirCheck.resolved, startedAtMs, knownTeammatesMap);
       for (const teammate of diskUpdates) {
         broadcastToConversation(conversationId, { type: 'claude:teammate', teammate });
-      }
-      if (lineBuffer.trim()) {
-        const parsed = parseInteractiveTeamLine(lineBuffer, knownTeammatesMap);
-        if (parsed?.kind === 'teammate') {
-          broadcastToConversation(conversationId, {
-            type: 'claude:teammate',
-            teammate: parsed.teammate,
-          });
-        }
       }
       broadcastToConversation(conversationId, {
         type: 'session:completed',
@@ -3362,6 +3385,9 @@ function createBridgeApp(options = {}) {
     const run = activeRuns.get(conversationId);
     if (!run || run.mode !== 'interactive' || !run.pty) {
       return res.status(404).json({ error: 'Tidak ada sesi PTY interaktif aktif untuk percakapan ini.' });
+    }
+    if (typeof run.dispatchInitialPrompt === 'function') {
+      run.dispatchInitialPrompt();
     }
     const payload = appendEnter && !input.endsWith('\r') && !input.endsWith('\n')
       ? `${input}\r`

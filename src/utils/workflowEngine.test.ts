@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { CustomAgentProfile, WorkflowConnection } from '../types/studio';
+import { CustomAgentProfile, RuntimeTeammateTrace, WorkflowConnection } from '../types/studio';
 import { LiveGraphNode } from './agentGraph';
 import * as engine from './workflowEngine';
 import {
@@ -888,5 +888,141 @@ test('regression: permission denied transitions awaiting-permission node to fail
   assert.equal(contRun.steps['agent:project:backend'].status, 'running');
 });
 
+test('regression: permission routing enforces exact requestId matching, rejects ambiguous omitted requestId, and ignores finalized runs', () => {
+  const parallelNodes: LiveGraphNode[] = [
+    {
+      nodeId: 'agent:project:architect',
+      kind: 'agent',
+      refId: 'a1',
+      title: 'architect',
+      subtitle: '',
+      x: 0,
+      y: 0,
+      width: 220,
+      height: 120,
+      enabled: true,
+    },
+    {
+      nodeId: 'agent:project:backend',
+      kind: 'agent',
+      refId: 'a2',
+      title: 'backend',
+      subtitle: '',
+      x: 0,
+      y: 160,
+      width: 220,
+      height: 120,
+      enabled: true,
+    },
+  ];
+  const plan = engine.compileWorkflowExecutionPlan({
+    sessionId: 'conv-perm-routing',
+    nodes: parallelNodes,
+    connections: [],
+    customAgents: AGENTS,
+  });
 
+  let run = engine.initializeCoordinatorRunSteps(
+    engine.createInitialWorkflowRunState({ runId: 'wfr-perm-routing', plan, rootGoal: 'Parallel permissions' })
+  );
+  assert.equal(run.steps['agent:project:architect'].status, 'running');
+  assert.equal(run.steps['agent:project:backend'].status, 'running');
 
+  run = engine.applyCoordinatorPermissionState(run, {
+    requestId: 'req-arch-1',
+    toolName: 'Bash',
+    description: 'architect needs Bash',
+    commandOrPath: 'ls src',
+  });
+  run = engine.applyCoordinatorPermissionState(run, {
+    requestId: 'req-back-2',
+    toolName: 'Edit',
+    description: 'backend needs Edit',
+    commandOrPath: 'src/api.ts',
+  });
+  assert.equal(run.steps['agent:project:architect'].status, 'awaiting-permission');
+  assert.equal(run.steps['agent:project:backend'].status, 'awaiting-permission');
+
+  // Unmatched requestId must NOT fall back to resolving all awaiting permissions
+  const afterWrongId = engine.applyCoordinatorPermissionResolution(run, {
+    allow: false,
+    requestId: 'req-does-not-exist',
+  });
+  assert.equal(afterWrongId.steps['agent:project:architect'].status, 'awaiting-permission');
+  assert.equal(afterWrongId.steps['agent:project:backend'].status, 'awaiting-permission');
+
+  // Omitted requestId with > 1 awaiting permissions is ambiguous and must be rejected cleanly
+  const afterAmbiguous = engine.applyCoordinatorPermissionResolution(run, {
+    allow: true,
+  });
+  assert.equal(afterAmbiguous.steps['agent:project:architect'].status, 'awaiting-permission');
+  assert.equal(afterAmbiguous.steps['agent:project:backend'].status, 'awaiting-permission');
+
+  // Matching requestId resolves ONLY its matching node
+  run = engine.applyCoordinatorPermissionResolution(run, {
+    allow: true,
+    requestId: 'req-arch-1',
+  });
+  assert.equal(run.steps['agent:project:architect'].status, 'running');
+  assert.equal(run.steps['agent:project:backend'].status, 'awaiting-permission');
+
+  // Now only 1 permission remains awaiting: omitted requestId safely resolves that sole request
+  run = engine.applyCoordinatorPermissionResolution(run, {
+    allow: true,
+  });
+  assert.equal(run.steps['agent:project:backend'].status, 'running');
+
+  // Late/duplicate teammate or permission events cannot mutate already-finalized steps
+  const archDone: RuntimeTeammateTrace = {
+    id: 'tm-arch',
+    name: 'architect',
+    role: 'architect',
+    task: 'Architecture plan ready',
+    status: 'completed',
+    startedAt: '10:00:00',
+    source: 'claude-code-runtime',
+  };
+  run = engine.applyCoordinatorTeammateEvent(run, archDone, '10:00:01', '2026-01-01T10:00:01.000Z').nextState;
+  const completedAtFirst = run.steps['agent:project:architect'].completedAt;
+  assert.equal(run.steps['agent:project:architect'].status, 'completed');
+
+  // Duplicate completion or late running event must not overwrite completedAt or regress status
+  const lateRunning: RuntimeTeammateTrace = { ...archDone, status: 'running', task: 'Late stale ping' };
+  const afterLateRunning = engine.applyCoordinatorTeammateEvent(run, lateRunning, '10:00:02', '2026-01-01T10:00:02.000Z').nextState;
+  assert.equal(afterLateRunning.steps['agent:project:architect'].status, 'completed');
+  assert.equal(afterLateRunning.steps['agent:project:architect'].completedAt, completedAtFirst);
+
+  // Deny backend permission -> fails backend, run becomes failed
+  run = engine.applyCoordinatorPermissionState(run, {
+    requestId: 'req-back-3',
+    toolName: 'Bash',
+    description: 'backend run',
+    commandOrPath: 'npm test',
+  });
+  run = engine.applyCoordinatorPermissionResolution(run, {
+    allow: false,
+    requestId: 'req-back-3',
+  });
+  assert.equal(run.steps['agent:project:backend'].status, 'failed');
+  assert.equal(run.status, 'failed');
+
+  // Late allow or late teammate running must never resurrect finalized failed run/node
+  const lateAllow = engine.applyCoordinatorPermissionResolution(run, {
+    allow: true,
+    requestId: 'req-back-3',
+  });
+  assert.equal(lateAllow.steps['agent:project:backend'].status, 'failed');
+  assert.equal(lateAllow.status, 'failed');
+
+  const lateBackendRunning: RuntimeTeammateTrace = {
+    id: 'tm-back',
+    name: 'backend',
+    role: 'backend',
+    task: 'Still running',
+    status: 'running',
+    startedAt: '10:00:05',
+    source: 'claude-code-runtime',
+  };
+  const afterLateTeammate = engine.applyCoordinatorTeammateEvent(run, lateBackendRunning).nextState;
+  assert.equal(afterLateTeammate.steps['agent:project:backend'].status, 'failed');
+});

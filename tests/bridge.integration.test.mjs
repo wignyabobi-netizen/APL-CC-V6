@@ -676,3 +676,25 @@ test('Single interactive Coordinator PTY session orchestrates parallel/sequentia
   }
 });
 
+test('createAnsiChunkStripper cleanly strips CSI and OSC sequences split across ConPTY read chunks', () => {
+  const { createAnsiChunkStripper } = require('../local-bridge/ptyRunner.js');
+  const stripper = createAnsiChunkStripper();
+  const chunks = [
+    '\u001b]0;Claude Code\u001b', // OSC split before ST (\u001b\\)
+    '\\{"type":"interactive_init","isTTY":true}\r\n\u001b[2', // CSI cursor pos split across chunks
+    ';1HSpawned teammate planner - Design\u001b[K\r\n\u001b', // Bare ESC at chunk boundary
+    '[3;1HTeammate\u001b[Cplanner\u001b[Ccompleted - Done\r\n',
+  ];
+  let clean = '';
+  for (const ch of chunks) {
+    clean += stripper.push(ch);
+  }
+  clean += stripper.flush();
+  const lines = clean.split('\n').map((l) => l.trim()).filter(Boolean);
+  assert.deepEqual(lines, [
+    '{"type":"interactive_init","isTTY":true}',
+    'Spawned teammate planner - Design',
+    'Teammate planner completed - Done',
+  ]);
+});
+

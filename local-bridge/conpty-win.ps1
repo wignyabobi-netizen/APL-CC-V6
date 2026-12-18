@@ -1,14 +1,14 @@
 param(
-  [int]$Cols = 120,
-  [int]$Rows = 36,
-  [Parameter(Mandatory = $true)][string]$Command,
-  [Parameter(ValueFromRemainingArguments = $true)][string[]]$CommandArgs
+  [int]$AplCols = 120,
+  [int]$AplRows = 36,
+  [Parameter(Mandatory = $true)][string]$AplCommand,
+  [Parameter(ValueFromRemainingArguments = $true)][string[]]$AplCommandArgs
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-Add-Type -TypeDefinition @'
+$conPtyCSharpSource = @'
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -28,6 +28,7 @@ public sealed class AplConPtyState {
 public static class AplConPty {
     public const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
     public const uint CREATE_SUSPENDED = 0x00000004;
+    public const uint INFINITE = 0xFFFFFFFF;
     public static readonly IntPtr PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = (IntPtr)0x00020016;
     public const int JobObjectExtendedLimitInformation = 9;
     public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
@@ -37,6 +38,10 @@ public static class AplConPty {
         public short X;
         public short Y;
         public COORD(short x, short y) { X = x; Y = y; }
+    }
+
+    public static COORD CreateCoord(int x, int y) {
+        return new COORD((short)x, (short)y);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -68,7 +73,7 @@ public static class AplConPty {
         public IntPtr hStdError;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct STARTUPINFOEX {
         public STARTUPINFO StartupInfo;
         public IntPtr lpAttributeList;
@@ -322,6 +327,49 @@ public static class AplConPty {
 }
 '@
 
+if (-not ([System.Management.Automation.PSTypeName]'AplConPty').Type) {
+  $loadedFromCache = $false
+  try {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+      $srcBytes = [System.Text.Encoding]::UTF8.GetBytes($conPtyCSharpSource)
+      $hashHex = ([System.BitConverter]::ToString($sha.ComputeHash($srcBytes))).Replace('-', '').Substring(0, 16).ToLowerInvariant()
+    } finally {
+      $sha.Dispose()
+    }
+    $cacheDir = Join-Path ([System.IO.Path]::GetTempPath()) 'apl-cc-conpty-cache'
+    if (-not (Test-Path -LiteralPath $cacheDir)) {
+      [void](New-Item -ItemType Directory -Path $cacheDir -Force)
+    }
+    $cacheDll = Join-Path $cacheDir ("AplConPty-$hashHex.dll")
+    if (-not (Test-Path -LiteralPath $cacheDll)) {
+      $tmpDll = Join-Path $cacheDir ("AplConPty-$hashHex.$PID.$([Guid]::NewGuid().ToString('N')).tmp.dll")
+      try {
+        Add-Type -TypeDefinition $conPtyCSharpSource -OutputAssembly $tmpDll -ErrorAction Stop
+        if (-not (Test-Path -LiteralPath $cacheDll)) {
+          try {
+            Move-Item -LiteralPath $tmpDll -Destination $cacheDll -Force -ErrorAction SilentlyContinue
+          } catch {}
+        }
+      } finally {
+        if (Test-Path -LiteralPath $tmpDll) {
+          Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+        }
+      }
+    }
+    if (Test-Path -LiteralPath $cacheDll) {
+      Add-Type -Path $cacheDll -ErrorAction Stop
+      $loadedFromCache = $true
+    }
+  } catch {
+    $loadedFromCache = $false
+  }
+
+  if (-not $loadedFromCache -or -not ([System.Management.Automation.PSTypeName]'AplConPty').Type) {
+    Add-Type -TypeDefinition $conPtyCSharpSource -ErrorAction Stop
+  }
+}
+
 function Quote-WinArg([string]$Arg) {
   if ($Arg -eq "") { return '""' }
   if ($Arg -notmatch '[\s"]') { return $Arg }
@@ -346,8 +394,8 @@ function Quote-WinArg([string]$Arg) {
   return $sb.ToString()
 }
 
-$allArgs = @($Command)
-if ($CommandArgs) { $allArgs += $CommandArgs }
+$allArgs = @($AplCommand)
+if ($AplCommandArgs) { $allArgs += $AplCommandArgs }
 $cmdLine = ($allArgs | ForEach-Object { Quote-WinArg $_ }) -join ' '
 
 $inRead = $null
@@ -380,7 +428,8 @@ try {
     throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
   }
 
-  $hr = [AplConPty]::CreatePseudoConsole((New-Object AplConPty+COORD ([int16]$Cols, [int16]$Rows)), $inRead, $outWrite, 0, [ref]$hPC)
+  $coord = [AplConPty]::CreateCoord($AplCols, $AplRows)
+  $hr = [AplConPty]::CreatePseudoConsole($coord, $inRead, $outWrite, 0, [ref]$hPC)
   if ($hr -ne 0) {
     throw (New-Object System.ComponentModel.Win32Exception($hr))
   }
@@ -451,8 +500,15 @@ try {
   $readerThread = [AplConPty]::StartOutputPump($ptyReadStream, $stdoutStream)
   $stdinThread = [AplConPty]::StartStdinPump($stdinStream, $ptyWriteStream, $ptyState)
 
-  [void][AplConPty]::WaitForSingleObject($pi.hProcess, 0xFFFFFFFF)
+  [void][AplConPty]::WaitForSingleObject($pi.hProcess, [AplConPty]::INFINITE)
   [void][AplConPty]::GetExitCodeProcess($pi.hProcess, [ref]$exitCode)
+} catch {
+  $exitCode = 1
+  $errDetail = if ($_.Exception) { $_.Exception.Message } else { [string]$_ }
+  if ($_.Exception -and $_.Exception.InnerException) {
+    $errDetail = "$errDetail ($($_.Exception.InnerException.Message))"
+  }
+  [Console]::Error.WriteLine("[conpty-win] Startup/runtime error: $errDetail")
 } finally {
   # Kill any remaining descendants inside the Win32 Job Object so workspace CWD locks release immediately
   if ($hJob -ne [IntPtr]::Zero) {

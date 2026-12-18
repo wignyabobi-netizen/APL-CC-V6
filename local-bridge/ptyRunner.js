@@ -171,11 +171,85 @@ function stripAnsiSequences(input) {
   if (typeof input !== 'string' || !input) return '';
   return input
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
-    .replace(/\u001b\[(\d+);1[Hf]/g, '\n')
-    .replace(/\u001b\[(\d+)C/g, (_m, n) => ' '.repeat(Math.min(Math.max(1, Number(n) || 1), 80)))
+    .replace(/\u001b\[(\d*);1[Hf]/g, '\n')
+    .replace(/\u001b\[(\d*)E/g, '\n')
+    .replace(/\u001b\[(\d*)C/g, (_m, n) => ' '.repeat(Math.min(Math.max(1, Number(n) || 1), 80)))
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
     .replace(/\u001b[@-Z\\-_]/g, '')
     .replace(/\r/g, '');
+}
+
+/**
+ * Stateful chunk-safe ANSI escape stripper so escape sequences (e.g. `\x1b[2;1H`
+ * or OSC titles) split across ConPTY read chunks never leave partial `2;1H` garbage
+ * attached to subsequent parsed lines.
+ */
+function createAnsiChunkStripper() {
+  let pendingEsc = '';
+  const MAX_PENDING_ESC = 4096;
+
+  function findIncompleteEscIndex(text) {
+    let i = 0;
+    while (i < text.length) {
+      const esc = text.indexOf('\u001b', i);
+      if (esc < 0) return -1;
+      if (esc + 1 >= text.length) return esc;
+
+      const next = text[esc + 1];
+      if (next === '[') {
+        const match = /^\u001b\[[0-9;?]*[ -/]*[@-~]/.exec(text.slice(esc));
+        if (!match) {
+          return text.length - esc < MAX_PENDING_ESC ? esc : -1;
+        }
+        i = esc + match[0].length;
+        continue;
+      }
+
+      if (next === ']') {
+        let j = esc + 2;
+        let terminated = false;
+        while (j < text.length) {
+          if (text[j] === '\u0007') {
+            i = j + 1;
+            terminated = true;
+            break;
+          }
+          if (text[j] === '\u001b' && j + 1 < text.length && text[j + 1] === '\\') {
+            i = j + 2;
+            terminated = true;
+            break;
+          }
+          j += 1;
+        }
+        if (!terminated) {
+          return text.length - esc < MAX_PENDING_ESC ? esc : -1;
+        }
+        continue;
+      }
+
+      i = esc + 2;
+    }
+    return -1;
+  }
+
+  return {
+    push(chunkText) {
+      if (typeof chunkText !== 'string' || !chunkText) return '';
+      const combined = pendingEsc ? `${pendingEsc}${chunkText}` : chunkText;
+      pendingEsc = '';
+      const splitIdx = findIncompleteEscIndex(combined);
+      const completePart = splitIdx >= 0 ? combined.slice(0, splitIdx) : combined;
+      if (splitIdx >= 0) {
+        pendingEsc = combined.slice(splitIdx);
+      }
+      return stripAnsiSequences(completePart);
+    },
+    flush(tailText = '') {
+      const combined = `${pendingEsc}${typeof tailText === 'string' ? tailText : ''}`;
+      pendingEsc = '';
+      return stripAnsiSequences(combined);
+    },
+  };
 }
 
 /**
@@ -310,4 +384,5 @@ module.exports = {
   resetPtySupportCache,
   spawnInteractivePtyCli,
   stripAnsiSequences,
+  createAnsiChunkStripper,
 };

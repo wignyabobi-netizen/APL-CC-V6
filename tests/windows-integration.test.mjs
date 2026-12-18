@@ -146,7 +146,11 @@ test(
   'Windows live ConPTY spawns interactive process and releases cwd lock before rmSync (Windows only)',
   { skip: process.platform !== 'win32' },
   async () => {
-    const { inspectPtySupport, spawnInteractivePtyCli, stripAnsiSequences } = require('../local-bridge/ptyRunner.js');
+    const {
+      inspectPtySupport,
+      spawnInteractivePtyCli,
+      createAnsiChunkStripper,
+    } = require('../local-bridge/ptyRunner.js');
     const probe = inspectPtySupport('win32');
     assert.equal(probe.supported, true);
     assert.equal(probe.backend, 'conpty-win');
@@ -168,21 +172,40 @@ test(
       }
     );
 
+    const ansiStripper = createAnsiChunkStripper();
     let out = '';
+    let stderrOut = '';
     pty.child.stdout.on('data', (chunk) => {
-      out += stripAnsiSequences(chunk.toString('utf8'));
+      out += ansiStripper.push(chunk.toString('utf8'));
+    });
+    pty.child.stderr.on('data', (chunk) => {
+      stderrOut += chunk.toString('utf8');
     });
 
-    await new Promise((r) => setTimeout(r, 800));
-    pty.writeInput('spawn\r');
-    await new Promise((r) => setTimeout(r, 500));
-    assert.match(out, /"isTTY":\s*true/);
-    assert.match(out, /"agentTeamsEnv":\s*true/);
+    const waitForOut = async (regex, timeoutMs = 8000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (regex.test(out)) return;
+        if (pty.child.exitCode !== null) {
+          throw new Error(`ConPTY helper exited early (${pty.child.exitCode}). stderr=${stderrOut} out=${out}`);
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error(`Timed out waiting for ${regex}. stderr=${stderrOut} out=${out}`);
+    };
 
-    await pty.terminateAsync(4000);
-    // Strict cleanup without retrying/swallowing EBUSY
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    assert.equal(fs.existsSync(tmpDir), false);
+    try {
+      await waitForOut(/"isTTY":\s*true/, 8000);
+      assert.match(out, /"agentTeamsEnv":\s*true/);
+      pty.writeInput('spawn\r');
+      await waitForOut(/Teammate researcher completed/, 5000);
+      assert.match(out, /Spawned teammate researcher/);
+    } finally {
+      await pty.terminateAsync(4000);
+      // Strict cleanup without retrying/swallowing EBUSY
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      assert.equal(fs.existsSync(tmpDir), false);
+    }
   }
 );
 

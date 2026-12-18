@@ -967,6 +967,14 @@ export function applyCoordinatorTeammateEvent(
   if (!existing) {
     return { nextState: runState, newlyPausedGateIds: [] };
   }
+  if (
+    existing.status === 'completed' ||
+    existing.status === 'failed' ||
+    existing.status === 'stopped' ||
+    existing.status === 'blocked'
+  ) {
+    return { nextState: runState, newlyPausedGateIds: [] };
+  }
 
   if (teammate.status === 'error' || (teammate.status as string) === 'failed') {
     const failedState = applyWorkflowStepFailure(
@@ -1027,13 +1035,11 @@ export function applyCoordinatorTeammateEvent(
       }
     }
   } else {
-    // running or idle: never clobber completed or awaiting-permission state
+    // running or idle: never clobber awaiting-permission state
     const preservedStatus =
-      existing.status === 'completed'
-        ? 'completed'
-        : existing.status === 'awaiting-permission'
-          ? 'awaiting-permission'
-          : 'running';
+      existing.status === 'awaiting-permission'
+        ? 'awaiting-permission'
+        : 'running';
     nextSteps[targetStepId] = {
       ...existing,
       matchedTeammateId: teammate.id,
@@ -1189,19 +1195,36 @@ export function applyCoordinatorPermissionResolution(
     nowIso?: string;
   }
 ): WorkflowRunState {
-  if (runState.status === 'stopped') return runState;
+  if (
+    runState.status === 'stopped' ||
+    runState.status === 'completed' ||
+    runState.status === 'failed'
+  ) {
+    return runState;
+  }
   const nowIso = options.nowIso || new Date().toISOString();
   const awaitingEntries = Object.entries(runState.steps).filter(
     ([, st]) => st.status === 'awaiting-permission'
   );
   if (awaitingEntries.length === 0) return runState;
 
-  const targetIds = options.requestId
-    ? awaitingEntries
-        .filter(([, st]) => st.pendingPermission?.requestId === options.requestId)
-        .map(([nid]) => nid)
-    : awaitingEntries.map(([nid]) => nid);
-  const resolvedIds = targetIds.length > 0 ? targetIds : awaitingEntries.map(([nid]) => nid);
+  const requestedId = typeof options.requestId === 'string' ? options.requestId.trim() : '';
+  let resolvedIds: string[];
+  if (requestedId) {
+    resolvedIds = awaitingEntries
+      .filter(([, st]) => st.pendingPermission?.requestId === requestedId)
+      .map(([nid]) => nid);
+    if (resolvedIds.length === 0) {
+      // Never fall back to resolving unrelated waiting permission requests
+      return runState;
+    }
+  } else {
+    if (awaitingEntries.length !== 1) {
+      // Reject ambiguous omitted requestId when multiple steps await permission
+      return runState;
+    }
+    resolvedIds = [awaitingEntries[0][0]];
+  }
 
   if (!options.allow) {
     let draft = runState;
@@ -1237,10 +1260,23 @@ export function applyCoordinatorPermissionState(
   runState: WorkflowRunState,
   permissionRequest: PermissionPromptRequest | null
 ): WorkflowRunState {
-  if (runState.status === 'stopped') return runState;
+  if (
+    runState.status === 'stopped' ||
+    runState.status === 'completed' ||
+    runState.status === 'failed'
+  ) {
+    return runState;
+  }
   if (!permissionRequest) {
     return applyCoordinatorPermissionResolution(runState, { allow: true });
   }
+
+  const alreadyAwaitingSame = Object.values(runState.steps).some(
+    (st) =>
+      st.status === 'awaiting-permission' &&
+      st.pendingPermission?.requestId === permissionRequest.requestId
+  );
+  if (alreadyAwaitingSame) return runState;
 
   const nextSteps = { ...runState.steps };
   const runningSteps = runState.plan.steps.filter(
@@ -1253,7 +1289,7 @@ export function applyCoordinatorPermissionState(
   const targetId =
     targets[0] ||
     (runningSteps.length === 1 ? runningSteps[0].nodeId : undefined);
-  if (targetId && nextSteps[targetId]) {
+  if (targetId && nextSteps[targetId] && nextSteps[targetId].status === 'running') {
     nextSteps[targetId] = {
       ...nextSteps[targetId],
       status: 'awaiting-permission',
